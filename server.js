@@ -301,9 +301,10 @@ function libreTranslate(texts, lang) {
 const TRANSLATE_SKIP = new Set(['script', 'style', 'select', 'option', 'textarea']);
 async function translateHtml(html, lang) {
   if (!LANGS.includes(lang)) return html;
-  const tagRe = new RegExp(`(<(${[...TRANSLATE_SKIP].join('|')})[\\s\\S]*?<\\/\\2>)|(>([^<]{1,2000})<)`, 'g');
+  // Leave the next opening tag intact so translate="no" works after inline text.
+  const tagRe = new RegExp(`(<(${[...TRANSLATE_SKIP].join('|')})[\\s\\S]*?<\\/\\2>|<[^<>]+ translate="no"[^<>]*>[^<]*)|>([^<]{1,2000})(?=<)`, 'g');
   const nodes = [];
-  html.replace(tagRe, (m, skipped, _t2, _m3, text) => {
+  html.replace(tagRe, (m, skipped, _t2, text) => {
     if (skipped) return m;
     const t = text && text.trim();
     if (t && /[A-Za-z]/.test(t) && !/^&/.test(t)) nodes.push(t);
@@ -317,14 +318,12 @@ async function translateHtml(html, lang) {
     pending.forEach((src, i) => { langCache[lang + ':' + src] = (arr[i] !== undefined ? arr[i] : src); });
     cacheSave();
   }
-  return html.replace(tagRe, (m, skipped) => {
+  return html.replace(tagRe, (m, skipped, _t2, text) => {
     if (skipped) return m;
-    return m.replace(/>([^<]{1,2000})</, (m2, inner) => {
-      const t = inner.trim();
-      if (!(t && /[A-Za-z]/.test(t)) || /^&/.test(t)) return m2;
-      const hit = langCache[lang + ':' + t];
-      return hit ? '>' + esc(hit) + '<' : m2;
-    });
+    const t = text.trim();
+    if (!(t && /[A-Za-z]/.test(t)) || /^&/.test(t)) return m;
+    const hit = langCache[lang + ':' + t];
+    return hit ? '>' + text.replace(t, () => esc(hit)) : m;
   }).replace(/<html/, '<html lang="' + lang + '"');
 }
 // wrap res.send for GET HTML pages
@@ -515,12 +514,12 @@ ${canManage ? `<form action="/app/${a.id}/shot/${s.id}/delete" method="post" ons
     <p style="margin-top:.6rem;font-size:1.05rem"><b>Rating:</b> ${ratingRow}</p>
     <p class="small" style="margin-top:.3rem">Your rating — click a star button:</p>
     ${(res.locals.user) ? '<form action="/app/${a.id}/rate" method="post" style="display:flex;gap:.4rem;max-width:none;margin:.2rem 0">' + [1, 2, 3, 4, 5].map(function (i) { return '<button name="stars" value="' + i + '" class="ghost" style="padding:.2rem .6rem;' + ((myRating && myRating.stars === i) ? 'background:var(--accent);color:#000' : '') + '">★ ' + i + '</button>'; }).join("") + '</form>' : '<p class="small"><a href="/login">Log in</a> to rate this app.</p>'}
-    <p class="small">Requireshref="https://github.com/JuhaniLehtimaeki/Harpoon">Harpoon</a> by <b>Juhani Lehtimaeki</b>. Source: <a href="${esc(a.repo_url)}">${esc(a.repo_url)}</a><br>
-    This page is maintained by · You can download the app directly through the source link above, or simply scan the QR code on this page with Harpoon and install it ${esc(a.owner)} · The app itself is often also downloadable on OpenRepos and/or SailfishOS:Chum, or straight from the source link below · The safest way to get apps is the official <b>Jolla Store</b>; other stores: <a href="https://openrepos.net/">OpenRepos</a>, <a href="https://sailfishos-chum.github.io/">SailfishOS:Chum</a>. Apps are published by third-party developers – the store operator neither hosts nor reviews them. Install at your own risk.</p>
+    <p class="small">Requires <a translate="no" href="https://github.com/JuhaniLehtimaeki/Harpoon">Harpoon</a> by <b translate="no">Juhani Lehtimaeki</b>. Source: <a translate="no" href="${esc(a.repo_url)}">${esc(a.repo_url)}</a><br>
+    This page is maintained by <span translate="no">${esc(a.owner)}</span> · You can download the app directly through the source link above, or simply scan the QR code on this page with <span translate="no">Harpoon</span> and install it · The app itself is often also downloadable on OpenRepos and/or SailfishOS:Chum, or straight from the source link below · The safest way to get apps is the official <b>Jolla Store</b>; other stores: <a href="https://openrepos.net/">OpenRepos</a>, <a href="https://sailfishos-chum.github.io/">SailfishOS:Chum</a>. Apps are published by third-party developers – the store operator neither hosts nor reviews them. Install at your own risk.</p>
   </div>
   <div>
     <div class="qrbox"><img alt="QR code" src="/app/${a.id}/qr"></div>
-    <p class="small">Scan with Harpoon (Scan QR code) to add this app.</p>
+    <p class="small">Scan with <span translate="no">Harpoon</span> (Scan QR code) to add this app.</p>
     ${(res.locals.user && (res.locals.user.id === a.user_id || res.locals.user.role === 'admin'))
       ? `<a href="/app/${a.id}/edit" style="display:inline-block;background:var(--accent);color:#000;padding:.45rem 1rem;border-radius:8px;font-weight:600">✎ Edit app</a>
     <form action="/app/${a.id}/delete" method="post" onsubmit="return confirm('Remove this app completely?')" style="margin-top:.5rem"><button class="ghost">Remove app</button></form>
