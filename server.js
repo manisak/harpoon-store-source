@@ -12,7 +12,7 @@ const httpc = require('https');
 const QRCode = require('qrcode')
 
 const PORT = process.env.PORT || 8080;
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.HARPOON_DATA_DIR || path.join(__dirname, 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const db = new sqlite3.Database(path.join(DATA_DIR, 'store.db'));
@@ -162,6 +162,7 @@ if (!process.env.SESSION_SECRET) fs.writeFileSync(SECRET_FILE, SECRET);
 
 const app = express();
 app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '64kb' }));
 app.use(session({
   store: new SQLiteStore({ db: 'sessions.db', dir: DATA_DIR }),
   secret: SECRET,
@@ -631,9 +632,26 @@ function authLimit(req, res, next) {
   const e = authTries.get(ip) || { n: 0, ts: now };
   if (now - e.ts > 10 * 60 * 1000) { e.n = 0; e.ts = now; }
   e.n += 1; authTries.set(ip, e);
-  if (e.n > 8) return res.status(429).send(layout('Too many attempts', '<p>Too many login/registration attempts. Try again later.</p>', res.locals.user));
+  const authMax = Number(process.env.AUTH_LIMIT_MAX || 8);
+  if (e.n > authMax) {
+    if (String(req.originalUrl || '').startsWith('/api/')) return res.status(429).json({ ok: false, error: 'too_many_attempts' });
+    return res.status(429).send(layout('Too many attempts', '<p>Too many login/registration attempts. Try again later.</p>', res.locals.user));
+  }
   Object.defineProperty(req, 'authLimitOk', { value: true });
   next();
+}
+
+const apiWriteTries = new Map(); // key -> {n, ts}
+function apiWriteLimit(windowMs, max, keyFn) {
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = keyFn(req);
+    const e = apiWriteTries.get(key) || { n: 0, ts: now };
+    if (now - e.ts > windowMs) { e.n = 0; e.ts = now; }
+    e.n += 1; apiWriteTries.set(key, e);
+    if (e.n > max) return res.status(429).json({ ok: false, error: 'too_many_requests' });
+    next();
+  };
 }
 // password reset
 function oneTimeToken() { return crypto.randomBytes(24).toString('hex'); }
@@ -1206,11 +1224,102 @@ app.get('/api/app/:id/shot/:file', async (req, res) => {
   res.type(path.extname(p) === '.jpg' || path.extname(p) === '.jpeg' ? 'image/jpeg' : path.extname(p) === '.webp' ? 'image/webp' : 'image/png').send(fs.readFileSync(p));
 });
 
+// ---------- JSON auth/comment/rating API (for native clients) ----------
+
+function apiUser(user) {
+  if (!user) return null;
+  return { id: user.id, username: user.username, role: user.role };
+}
+
+app.get('/api/auth/me', (req, res) => {
+  const user = req.session && req.session.user;
+  res.json({ authenticated: !!user, user: apiUser(user || null) });
+});
+
+app.post('/api/auth/login', authLimit, async (req, res, next) => {
+  try {
+    const username = String((req.body && req.body.username) || '').trim();
+    const password = String((req.body && req.body.password) || '');
+    if (!username || !password) return res.status(400).json({ ok: false, error: 'missing_credentials' });
+
+    const u = await dbGet('SELECT * FROM users WHERE username=?', username);
+    let ok = false;
+    if (u) {
+      try {
+        ok = crypto.timingSafeEqual(Buffer.from(hash(password, u.salt), 'hex'), Buffer.from(u.passhash, 'hex'));
+      } catch (_) {
+        ok = false;
+      }
+    }
+    if (!ok) return res.status(401).json({ ok: false, error: 'invalid_credentials' });
+    if (!u.active) return res.status(403).json({ ok: false, error: 'account_pending' });
+
+    req.session.user = { id: u.id, username: u.username, role: u.role };
+    return req.session.save((err) => {
+      if (err) return next(err);
+      res.json({ ok: true, user: apiUser(req.session.user) });
+    });
+  } catch (e) { next(e); }
+});
+
+app.post('/api/auth/logout', (req, res, next) => {
+  if (!req.session) return res.json({ ok: true });
+  req.session.destroy((err) => {
+    if (err) return next(err);
+    res.clearCookie('connect.sid');
+    res.json({ ok: true });
+  });
+});
+
+app.post('/api/app/:id/rate', apiWriteLimit(60 * 1000, 30, (req) => `rate:${(req.session?.user?.id) || req.socket.remoteAddress || 'unknown'}`), async (req, res, next) => {
+  try {
+    const user = req.session && req.session.user;
+    if (!user) return res.status(401).json({ ok: false, error: 'unauthorized' });
+
+    const stars = Math.round(Number(req.body && req.body.stars));
+    if (!(stars >= 1 && stars <= 5)) return res.status(400).json({ ok: false, error: 'invalid_stars' });
+
+    const appRow = await dbGet("SELECT id FROM apps WHERE id=? AND status='approved'", req.params.id);
+    if (!appRow) return res.status(404).json({ ok: false, error: 'not_found' });
+
+    await dbRun(`INSERT INTO ratings (app_id, user_id, stars, created_at) VALUES (?,?,?,datetime('now'))
+      ON CONFLICT(app_id, user_id) DO UPDATE SET stars=excluded.stars, created_at=excluded.created_at`, req.params.id, user.id, stars);
+
+    const rstats = await dbGet('SELECT AVG(stars) AS avg, COUNT(*) AS n FROM ratings WHERE app_id=?', req.params.id);
+    res.json({ ok: true, app_id: Number(req.params.id), stars, rating: rstats?.avg || null, ratings: rstats?.n || 0 });
+  } catch (e) { next(e); }
+});
+
+app.post('/api/app/:id/comment', apiWriteLimit(60 * 1000, 10, (req) => `comment:${(req.session?.user?.id) || req.socket.remoteAddress || 'unknown'}`), async (req, res, next) => {
+  try {
+    const user = req.session && req.session.user;
+    if (!user) return res.status(401).json({ ok: false, error: 'unauthorized' });
+
+    const body = String((req.body && req.body.body) || '').trim().slice(0, 2000);
+    if (!body) return res.status(400).json({ ok: false, error: 'empty_comment' });
+
+    const appRow = await dbGet("SELECT id FROM apps WHERE id=? AND status='approved'", req.params.id);
+    if (!appRow) return res.status(404).json({ ok: false, error: 'not_found' });
+
+    const commentId = await dbRun("INSERT INTO app_comments (app_id, user_id, body, created_at) VALUES (?,?,?,datetime('now'))", appRow.id, user.id, body);
+    const comment = await dbGet('SELECT ac.id, ac.body, ac.created_at, u.username FROM app_comments ac JOIN users u ON u.id=ac.user_id WHERE ac.id=?', commentId);
+
+    res.status(201).json({ ok: true, app_id: Number(req.params.id), comment });
+  } catch (e) { next(e); }
+});
+
 require('./forum')(app, { esc, dbAll, dbGet, dbRun, layout });
 
 app.use((err, req, res, next) => {
   console.error(err);
+  if (String(req.originalUrl || '').startsWith('/api/')) {
+    return res.status(500).json({ ok: false, error: 'internal_error' });
+  }
   res.status(500).send(layout('Error', '<p>Something went wrong.</p>', req.session?.user));
 });
 
-app.listen(PORT, () => console.log(`Harpoon Store listening on http://0.0.0.0:${PORT}`));
+if (require.main === module) {
+  app.listen(PORT, () => console.log(`Harpoon Store listening on http://0.0.0.0:${PORT}`));
+}
+
+module.exports = { app, db };
